@@ -1,0 +1,659 @@
+# name: test/sql/hdbscan.test
+# description: HDBSCAN clustering extension tests
+# group: [hdbscan]
+
+require hdbscan
+
+# l2_normalize: unit norm
+query I
+SELECT round(list_sum(list_transform(l2_normalize([3,4]::FLOAT[]), lambda x: x*x))::DOUBLE, 5);
+----
+1.0
+
+# l2_normalize: zero vector unchanged
+query I
+SELECT l2_normalize([0,0,0]::FLOAT[]);
+----
+[0.0, 0.0, 0.0]
+
+# l2_normalize: NULL input
+query I
+SELECT l2_normalize(NULL::FLOAT[]);
+----
+NULL
+
+# hdbscan_backend returns a valid backend name
+query I
+SELECT hdbscan_backend() IN ('cpu', 'vulkan');
+----
+true
+
+# hdbscan_gpu_info reports the Vulkan device or a diagnostic
+query I
+SELECT regexp_matches(hdbscan_gpu_info(), '^vulkan=.+$');
+----
+true
+
+# hdbscan_vulkan_devices lists the selectable devices -- zero rows on a machine
+# with none, and never more than one of them selected
+query I
+SELECT count(*) FILTER (WHERE selected) <= 1 FROM hdbscan_vulkan_devices();
+----
+true
+
+# ...indexed contiguously from zero, because that index is what the setting and
+# DUCKDB_HDBSCAN_VULKAN_DEVICE accept
+query I
+SELECT coalesce(min(index) = 0 AND max(index) = count(*) - 1, true) FROM hdbscan_vulkan_devices();
+----
+true
+
+# The device setting round-trips, and '' means "choose automatically"
+statement ok
+SET hdbscan_vulkan_device = 'llvmpipe';
+
+query I
+SELECT current_setting('hdbscan_vulkan_device');
+----
+llvmpipe
+
+statement ok
+RESET hdbscan_vulkan_device;
+
+query I
+SELECT current_setting('hdbscan_vulkan_device');
+----
+(empty)
+
+# backend accepts the three names and rejects anything else
+statement error
+SELECT hdbscan(1, [1.0]::FLOAT[], backend := 'quantum');
+----
+Unknown backend 'quantum'; expected 'auto', 'vulkan', or 'cpu'
+
+# Basic cluster data: 3 well-separated blobs
+statement ok
+CREATE TABLE test_blobs AS
+SELECT i AS id,
+       [CAST((i % 3) * 10 + (i * 0.01) AS FLOAT),
+        CAST((i % 3) * 10 + (i * 0.007) AS FLOAT)]::FLOAT[] AS embedding
+FROM range(90) t(i);
+
+# Aggregate interface: 3 clusters of 30 each
+query II
+SELECT label, count(*) AS cnt
+FROM (SELECT UNNEST(hdbscan(id, embedding, min_cluster_size := 10), recursive := true) FROM test_blobs)
+GROUP BY label ORDER BY label;
+----
+0	30
+1	30
+2	30
+
+# Aggregate: no NULLs in label output
+query I
+SELECT count(*) FILTER (WHERE label IS NULL)
+FROM (SELECT UNNEST(hdbscan(id, embedding, min_cluster_size := 10), recursive := true) FROM test_blobs);
+----
+0
+
+# Table function interface: same 3 clusters
+query II
+SELECT label, count(*) AS cnt
+FROM hdbscan('SELECT id, embedding FROM test_blobs', min_cluster_size => 10)
+GROUP BY label ORDER BY label;
+----
+0	30
+1	30
+2	30
+
+# Table function: row count matches input
+query I
+SELECT count(*) = 90
+FROM hdbscan('SELECT id, embedding FROM test_blobs', min_cluster_size => 10);
+----
+true
+
+# Medoid via TVF: exactly one medoid per cluster
+query II
+SELECT label, sum(is_medoid::INT) AS medoids
+FROM hdbscan('SELECT id, embedding FROM test_blobs',
+             min_cluster_size => 10, calculate_medoid => true)
+WHERE label >= 0
+GROUP BY label ORDER BY label;
+----
+0	1
+1	1
+2	1
+
+# Medoid via aggregate: exactly one medoid per cluster
+query II
+SELECT label, sum(is_medoid::INT) AS medoids
+FROM (SELECT UNNEST(hdbscan(id, embedding, min_cluster_size := 10, calculate_medoid := true), recursive := true) FROM test_blobs)
+WHERE label >= 0
+GROUP BY label ORDER BY label;
+----
+0	1
+1	1
+2	1
+
+# max_cluster_size_fraction = 0.0 is valid (disabled)
+query I
+SELECT count(DISTINCT label) >= 2
+FROM hdbscan('SELECT id, embedding FROM test_blobs',
+             min_cluster_size => 10, max_cluster_size_fraction => 0.0);
+----
+true
+
+# max_cluster_size_fraction: suppress clusters >= 30% of data (each blob is 30/90=33.3%, so fraction=0.30 drops all)
+query I
+SELECT count(DISTINCT label) FILTER (WHERE label >= 0) = 0
+FROM hdbscan('SELECT id, embedding FROM test_blobs',
+             min_cluster_size => 5, max_cluster_size_fraction => 0.30);
+----
+true
+
+# Error: max_cluster_size_fraction = 1.0 is invalid
+statement error
+SELECT * FROM hdbscan('SELECT id, embedding FROM test_blobs', max_cluster_size_fraction => 1.0);
+----
+max_cluster_size_fraction must be in (0,1)
+
+# Error: max_cluster_size_fraction negative is invalid
+statement error
+SELECT * FROM hdbscan('SELECT id, embedding FROM test_blobs', max_cluster_size_fraction => -0.1);
+----
+max_cluster_size_fraction must be in (0,1)
+
+# CPU backend explicitly
+query I
+SELECT count(*) > 0
+FROM hdbscan('SELECT id, embedding FROM test_blobs',
+             min_cluster_size => 10, backend => 'cpu');
+----
+true
+
+# NULL embedding handling in aggregate: 3 rows in, 3 rows out, middle is NULL
+statement ok
+CREATE TABLE test_null AS
+SELECT 1 AS id, [1.0, 0.0]::FLOAT[] AS emb
+UNION ALL SELECT 2, NULL::FLOAT[]
+UNION ALL SELECT 3, [0.0, 1.0]::FLOAT[];
+
+query I
+SELECT count(*) = 3
+FROM (SELECT UNNEST(hdbscan(id, emb, min_cluster_size := 2), recursive := true) FROM test_null);
+----
+true
+
+# NULL row gets NULL label/probability
+query I
+SELECT label IS NULL AND probability IS NULL
+FROM (SELECT UNNEST(hdbscan(id, emb, min_cluster_size := 2), recursive := true) FROM test_null)
+WHERE key = 2;
+----
+true
+
+# hdbscan_cpu_info reports "<simd kernel>/<threads>"
+query I
+SELECT regexp_matches(hdbscan_cpu_info(), '^(avx512|avx2|sse2|neon|scalar)/[0-9]+$');
+----
+true
+
+# ---------------------------------------------------------------------------
+# Parallel CPU path.  The fixtures above are 90x2, far below the thresholds in
+# RunCpuHdbscan, so they only ever exercise the serial fit.  300x128 clears both
+# gates (core distances m^2*n >= 4e6, MST m*n >= 3e4): 4 well-separated blobs.
+# ---------------------------------------------------------------------------
+statement ok
+CREATE TABLE test_parallel AS
+SELECT i AS id,
+       list_transform(range(0, 128),
+                      lambda j: CAST((i % 4) * 5.0 + sin(i * 0.7 + j) * 0.05 AS FLOAT))::FLOAT[] AS embedding
+FROM range(300) t(i);
+
+query II
+SELECT label, count(*) AS cnt
+FROM (SELECT UNNEST(hdbscan(id, embedding, min_cluster_size := 20), recursive := true) FROM test_parallel)
+GROUP BY label ORDER BY label;
+----
+0	75
+1	75
+2	75
+3	75
+
+# Same partition through the table function
+query II
+SELECT label, count(*) AS cnt
+FROM hdbscan('SELECT id, embedding FROM test_parallel', min_cluster_size => 20)
+GROUP BY label ORDER BY label;
+----
+0	75
+1	75
+2	75
+3	75
+
+# The parallel fit is deterministic: two runs agree on every label AND probability
+query I
+SELECT count(*) FROM (
+  SELECT UNNEST(hdbscan(id, embedding, min_cluster_size := 20), recursive := true) FROM test_parallel
+) a JOIN (
+  SELECT UNNEST(hdbscan(id, embedding, min_cluster_size := 20), recursive := true) FROM test_parallel
+) b ON a.key = b.key
+WHERE a.label <> b.label OR a.probability <> b.probability;
+----
+0
+
+# Cosine kernel on the parallel path.  The blobs are separated by an additive
+# per-dimension offset, so 1/2/3 are near-collinear once magnitude is discarded
+# and cosine correctly merges them -- 2 clusters here, not the euclidean 4.
+query II
+SELECT label, count(*) AS cnt
+FROM hdbscan('SELECT id, embedding FROM test_parallel',
+             min_cluster_size => 20, metric => 'cosine')
+GROUP BY label ORDER BY label;
+----
+0	75
+1	225
+
+# Medoids over the pooled path: exactly one per cluster
+query II
+SELECT label, sum(is_medoid::INT) AS medoids
+FROM hdbscan('SELECT id, embedding FROM test_parallel',
+             min_cluster_size => 20, calculate_medoid => true)
+WHERE label >= 0
+GROUP BY label ORDER BY label;
+----
+0	1
+1	1
+2	1
+3	1
+
+# ---------------------------------------------------------------------------
+# cluster_selection_epsilon: "do not accept a split finer than this", so a
+# larger epsilon yields fewer, larger clusters.  Four tight blobs in two pairs:
+# ~0.1 across a blob, 2 and 3 inside the two pairs, ~40 between the pairs.  The
+# two pairs are deliberately not the same width, and every threshold asserted
+# below sits in a wide gap between those scales rather than near one of them, so
+# what each one selects is unambiguous.
+# ---------------------------------------------------------------------------
+statement ok
+CREATE TABLE test_epsilon AS
+SELECT i AS id,
+       [CAST(CASE WHEN i % 4 IN (2, 3) THEN 40 ELSE 0 END + sin(i * 0.7) * 0.05 AS FLOAT),
+        CAST(CASE WHEN i % 4 = 1 THEN 2 WHEN i % 4 = 3 THEN 3 ELSE 0 END
+             + cos(i * 0.7) * 0.05 AS FLOAT)]::FLOAT[] AS embedding
+FROM range(60) t(i);
+
+# epsilon 0 is a no-op: eom finds the four blobs.
+query II
+SELECT label, count(*) AS cnt FROM (
+  SELECT UNNEST(hdbscan(id, embedding, min_cluster_size := 5,
+                        cluster_selection_epsilon := 0.0), recursive := true)
+  FROM test_epsilon)
+WHERE label >= 0 GROUP BY label ORDER BY label;
+----
+0	15
+1	15
+2	15
+3	15
+
+# Above the within-pair separation and below the between-pair one, each pair
+# becomes one cluster.  Every positive epsilon used to give one and the same
+# answer -- the magnitude was discarded, because the comparison was inverted
+# and the root's lambda_birth is 0, so any finite epsilon tripped it.
+query II
+SELECT label, count(*) AS cnt FROM (
+  SELECT UNNEST(hdbscan(id, embedding, min_cluster_size := 5,
+                        cluster_selection_epsilon := 10.0), recursive := true)
+  FROM test_epsilon)
+WHERE label >= 0 GROUP BY label ORDER BY label;
+----
+0	30
+1	30
+
+# The same threshold through leaf selection, which used to ignore epsilon
+# entirely: it was never passed one.
+query II
+SELECT label, count(*) AS cnt FROM (
+  SELECT UNNEST(hdbscan(id, embedding, min_cluster_size := 5, cluster_selection_epsilon := 10.0,
+                        cluster_selection_method := 'leaf'), recursive := true)
+  FROM test_epsilon)
+WHERE label >= 0 GROUP BY label ORDER BY label;
+----
+0	30
+1	30
+
+# Past the between-pair separation the climb stops under the root rather than
+# collapsing everything into one cluster, because allow_single_cluster is off.
+query I
+SELECT count(DISTINCT label) FILTER (WHERE label >= 0) FROM (
+  SELECT UNNEST(hdbscan(id, embedding, min_cluster_size := 5,
+                        cluster_selection_epsilon := 100.0), recursive := true)
+  FROM test_epsilon);
+----
+2
+
+# ---------------------------------------------------------------------------
+# alpha
+# ---------------------------------------------------------------------------
+# alpha divides the *raw* distance, inside the max:
+#     mrd(a,b) = max(core_a, core_b, d(a,b) / alpha)
+# Core distances are not scaled.  Confirmed against the reference `hdbscan`
+# package's mutual_reachability() at alpha in {0.5, 2, 3}, reading the core
+# distances off the alpha=1 diagonal (where d = 0, so the diagonal is core).
+#
+# Scaling the finished mrd instead -- alpha * max(...), which this did until
+# 2026-08-14 -- multiplies every edge weight by one constant.  That cannot
+# change the MST, and stability is a sum of (lambda_p - lambda_birth), so every
+# stability scales together and the selection is invariant too.  Under that
+# reading the two queries below return the *same* answer; measured, they did.
+# Their disagreement is what this pins.
+
+statement ok
+CREATE TABLE test_alpha(id BIGINT, embedding FLOAT[]);
+
+statement ok
+INSERT INTO test_alpha VALUES
+    (0, [-0.391, -0.105]::FLOAT[]), (1, [0.998, 0.395]::FLOAT[]), (2, [-0.985, -0.003]::FLOAT[]),
+    (3, [-0.374, 0.089]::FLOAT[]), (4, [-0.965, 0.145]::FLOAT[]), (5, [0.141, 0.945]::FLOAT[]),
+    (6, [0.190, 0.306]::FLOAT[]), (7, [-0.896, 1.352]::FLOAT[]), (8, [-1.149, 0.661]::FLOAT[]),
+    (9, [-0.198, -0.528]::FLOAT[]), (10, [3.836, -0.168]::FLOAT[]), (11, [4.095, -0.028]::FLOAT[]),
+    (12, [4.371, -0.457]::FLOAT[]), (13, [3.999, -0.223]::FLOAT[]), (14, [4.194, -0.530]::FLOAT[]),
+    (15, [3.914, 0.053]::FLOAT[]), (16, [3.629, 0.246]::FLOAT[]), (17, [4.045, 0.252]::FLOAT[]),
+    (18, [4.240, -0.245]::FLOAT[]), (19, [3.801, -0.051]::FLOAT[]), (20, [2.823, 4.136]::FLOAT[]),
+    (21, [1.219, 2.532]::FLOAT[]), (22, [1.122, 2.557]::FLOAT[]), (23, [1.738, 3.055]::FLOAT[]),
+    (24, [4.264, 2.643]::FLOAT[]), (25, [1.682, 3.704]::FLOAT[]), (26, [0.952, 2.795]::FLOAT[]),
+    (27, [2.015, 4.052]::FLOAT[]), (28, [0.552, 4.709]::FLOAT[]), (29, [1.612, 3.386]::FLOAT[]);
+
+# Three blobs of ten, of deliberately unequal spread.  At alpha = 1 all three
+# survive whole.  This fixture reproduces all labels and probabilities
+# from the reference implementation.
+query II
+SELECT count(DISTINCT label) FILTER (WHERE label >= 0), count(*) FILTER (WHERE label = -1) FROM (
+  SELECT UNNEST(hdbscan(id, embedding, min_cluster_size := 3, min_samples := 3,
+                        alpha := 1.0), recursive := true)
+  FROM test_alpha);
+----
+3	0
+
+# alpha = 3 shrinks the raw distances while leaving the core distances alone, so
+# mutual reachability is decided by density over more of the graph and the loose
+# blob sheds its sparse members.  The same query under the old formula: 3 and 1.
+query II
+SELECT count(DISTINCT label) FILTER (WHERE label >= 0), count(*) FILTER (WHERE label = -1) FROM (
+  SELECT UNNEST(hdbscan(id, embedding, min_cluster_size := 3, min_samples := 3,
+                        alpha := 3.0), recursive := true)
+  FROM test_alpha);
+----
+3	9
+
+# alpha = 1 is the identity and must agree with omitting the parameter, label
+# for label.  PrimMST skips the divide at alpha = 1, so this also guards that
+# skipping it changes nothing.
+query I
+SELECT (SELECT string_agg(label::VARCHAR, ',' ORDER BY key) FROM (
+          SELECT UNNEST(hdbscan(id, embedding, min_cluster_size := 3, min_samples := 3,
+                                alpha := 1.0), recursive := true) FROM test_alpha))
+     = (SELECT string_agg(label::VARCHAR, ',' ORDER BY key) FROM (
+          SELECT UNNEST(hdbscan(id, embedding, min_cluster_size := 3, min_samples := 3),
+                        recursive := true) FROM test_alpha));
+----
+true
+
+# The table function takes the same parameter and must agree with the aggregate.
+query II
+SELECT count(DISTINCT label) FILTER (WHERE label >= 0), count(*) FILTER (WHERE label = -1)
+FROM hdbscan('SELECT id, embedding FROM test_alpha',
+             min_cluster_size => 3, min_samples => 3, alpha => 3.0);
+----
+3	9
+
+# alpha is a divisor now, so a non-positive value is a division by zero or a
+# sign flip rather than merely an odd setting.  The reference rejects it too.
+statement error
+SELECT UNNEST(hdbscan(id, embedding, min_cluster_size := 3, alpha := 0.0), recursive := true)
+FROM test_alpha;
+----
+alpha must be > 0
+
+statement error
+SELECT UNNEST(hdbscan(id, embedding, min_cluster_size := 3, alpha := -1.0), recursive := true)
+FROM test_alpha;
+----
+alpha must be > 0
+
+# ---------------------------------------------------------------------------
+# Membership probability
+# ---------------------------------------------------------------------------
+# probability = min(lambda_p, lambda_death) / lambda_death, where lambda_death
+# is the largest lambda over the cluster's direct child rows.  That is the
+# reference's get_probabilities (_hdbscan_tree.pyx).
+#
+# Until 2026-08-14 the CPU normalised over the cluster's own lambda span,
+# (lambda_p - lambda_birth) / (lambda_death - lambda_birth).  The two agree only
+# when lambda_birth = 0, i.e. for root-level clusters, so every point in every
+# deeper cluster was systematically too low.  The old values are given below
+# next to the expected ones; each of these six is off by enough that no rounding
+# can hide it.
+#
+# On this fixture the CPU reproduces the reference and the GPU backend exactly:
+# all 30 labels and all 30 probabilities, point 24 included (label 0, p = 0.098).
+# That is a happy accident of this data, not a guarantee -- mutual reachability
+# ties constantly (see the test_ties fixture below) and no tie-break can
+# reproduce another implementation's arbitrary order.
+
+query II
+SELECT key, round(probability::DOUBLE, 3) FROM (
+  SELECT UNNEST(hdbscan(id, embedding, min_cluster_size := 3, min_samples := 3),
+                recursive := true)
+  FROM test_alpha)
+WHERE key IN (0, 1, 7, 12, 20, 28) ORDER BY key;
+----
+0	1.0
+1	0.43
+7	0.5
+12	0.551
+20	0.517
+28	0.435
+
+# For the record, the same six under the old formula: 1.0, 0.161, 0.264, 0.502,
+# 0.208, 0.072.  Only key 0 -- a point at its cluster's lambda_death -- agreed.
+
+# A point at its cluster's maximum lambda is a full member under either reading;
+# a point that fell out early is not.  This is the shape the formula guarantees.
+query I
+SELECT count(*) FROM (
+  SELECT UNNEST(hdbscan(id, embedding, min_cluster_size := 3, min_samples := 3),
+                recursive := true)
+  FROM test_alpha)
+WHERE label >= 0 AND (probability <= 0.0 OR probability > 1.0);
+----
+0
+
+# ---------------------------------------------------------------------------
+# Tied mutual reachability
+# ---------------------------------------------------------------------------
+# Ties are not a corner case in HDBSCAN: max(core_a, core_b, d) returns a *core
+# distance* rather than the raw distance for the large majority of MST edges, and
+# every neighbour of a point x nearer than core[x] then takes the value core[x]
+# exactly.  BuildDendrogram therefore sorts on a total order (weight, then the
+# endpoints) -- ordering on weight alone would leave the dendrogram, and with it
+# the cluster granularity, to whatever std::sort does with equal elements.
+#
+# 27 points on three 3x3 unit grids set far apart.  Every within-grid distance is
+# one of {1, sqrt2, 2, sqrt5, 2*sqrt2}, so this is close to the worst case.
+
+statement ok
+CREATE TABLE test_ties AS
+SELECT (c*9 + r*3 + q) AS id,
+       [CAST(r + (CASE c WHEN 1 THEN 10 ELSE 0 END) AS FLOAT),
+        CAST(q + (CASE c WHEN 2 THEN 10 ELSE 0 END) AS FLOAT)]::FLOAT[] AS embedding
+FROM range(3) a(c), range(3) b(r), range(3) d(q);
+
+query II
+SELECT count(DISTINCT label) FILTER (WHERE label >= 0), count(*) FILTER (WHERE label = -1) FROM (
+  SELECT UNNEST(hdbscan(id, embedding, min_cluster_size := 3, min_samples := 3),
+                recursive := true)
+  FROM test_ties);
+----
+3	0
+
+# One row of 9 means every grid came out whole.
+query I
+SELECT DISTINCT count(*) FROM (
+  SELECT UNNEST(hdbscan(id, embedding, min_cluster_size := 3, min_samples := 3),
+                recursive := true)
+  FROM test_ties)
+WHERE label >= 0 GROUP BY label;
+----
+9
+
+# These probabilities are derivable by hand rather than copied from another
+# implementation, which is the point of the fixture.  A 3x3 unit grid's four
+# corners have their 3rd nearest neighbour at sqrt(2); the other five have theirs
+# at 1.  lambda is 1/d, so lambda_max = 1 and each corner sits at
+# 1/sqrt(2) = 0.707107.  Twelve corners across three grids, fifteen others.
+# The pre-2026-08-14 probability formula put the corners at 0.665265.
+query II
+SELECT round(probability::DOUBLE, 6), count(*) FROM (
+  SELECT UNNEST(hdbscan(id, embedding, min_cluster_size := 3, min_samples := 3),
+                recursive := true)
+  FROM test_ties)
+GROUP BY 1 ORDER BY 1;
+----
+0.707107	12
+1.0	15
+
+# ---------------------------------------------------------------------------
+# Medoid tie-break: three sites of 400 exact duplicates each.
+#
+# Every within-cluster distance is 0, so every member's sum of distances is 0
+# and the medoid is decided by nothing but the tie rule -- ComputeMedoids
+# compares strictly less than while walking members in ascending row index, so
+# the first member of each cluster wins.  Rows 0, 1 and 2 are the first members
+# of the three clusters (i % 3 assigns the site), so those are the answer.
+#
+# This is the only medoid semantic a second implementation cannot infer from
+# the maths, and doc/vulkan_backend_plan.md's K3 has to reproduce it exactly:
+# the GPU sums in a different arithmetic but must break the tie the same way.
+statement ok
+CREATE TABLE test_medoid_ties AS
+SELECT i AS id,
+       [CAST((i % 3) * 10 AS FLOAT), CAST((i % 3) * 10 AS FLOAT)]::FLOAT[] AS embedding
+FROM range(1200) t(i);
+
+query II
+SELECT count(*) FILTER (WHERE is_medoid), list(key ORDER BY key) FILTER (WHERE is_medoid) FROM (
+  SELECT UNNEST(hdbscan(id, embedding, min_cluster_size := 5, min_samples := 5,
+                        calculate_medoid := true), recursive := true)
+  FROM test_medoid_ties);
+----
+3	[0, 1, 2]
+
+statement ok
+DROP TABLE test_blobs;
+
+statement ok
+DROP TABLE test_alpha;
+
+statement ok
+DROP TABLE test_ties;
+
+statement ok
+DROP TABLE test_medoid_ties;
+
+statement ok
+DROP TABLE test_null;
+
+statement ok
+DROP TABLE test_parallel;
+
+statement ok
+DROP TABLE test_epsilon;
+
+# ---------------------------------------------------------------------------
+# hdbscan_relative_validity -- the fast DBCV approximation over a labelling the
+# table already holds.
+# ---------------------------------------------------------------------------
+
+statement ok
+CREATE TABLE test_validity(label BIGINT, v FLOAT[2]);
+
+statement ok
+INSERT INTO test_validity VALUES
+  (0, [0, 0]), (0, [0, 0.1]), (0, [0.1, 0]),
+  (1, [10, 10]), (1, [10, 10.1]), (1, [10.1, 10]);
+
+# Two tight, far-apart clusters.  Hand-computed: with min_samples 1 the mutual
+# reachability is the raw distance, so the MST is four 0.1 edges inside the two
+# triples and one 14.0716 bridge between them.  Every cluster is then
+# (14.0716 - 0.1) / 14.0716 = 0.99289 valid, and both are the same size.
+query I
+SELECT round(hdbscan_relative_validity(label, v, min_samples := 1), 5) FROM test_validity;
+----
+0.99289
+
+# The score is bounded by 1 and reached only in the limit, so a real grouping
+# stays under it -- a guard against a formula that saturates.
+query I
+SELECT hdbscan_relative_validity(label, v, min_samples := 1) BETWEEN -1 AND 1 FROM test_validity;
+----
+true
+
+# Cutting each spatial cluster across the other's label is the same points and
+# the same MST, scored negative: the widest edge inside a "cluster" is now the
+# bridge, and its nearest other cluster is 0.1 away.
+query I
+SELECT hdbscan_relative_validity(label, v, min_samples := 1) < 0
+FROM (SELECT (rowid % 2)::BIGINT AS label, v FROM test_validity);
+----
+true
+
+# One cluster and the rest noise: no separation to another cluster exists, so
+# the correction of Moulavi et al. stands in for it, and the noise dilutes the
+# score by size -- three of six points labelled.
+query I
+SELECT round(hdbscan_relative_validity(CASE WHEN v[1] < 1 THEN 0 ELSE -1 END, v,
+                                       min_samples := 1), 5) FROM test_validity;
+----
+0.49822
+
+# Nothing labelled is NULL, never 0: a 0 would read as a measured score of
+# exactly no separation.
+query I
+SELECT hdbscan_relative_validity(-1::BIGINT, v, min_samples := 1) IS NULL FROM test_validity;
+----
+true
+
+# Under two points there is no spanning tree.
+query I
+SELECT hdbscan_relative_validity(label, v, min_samples := 1) IS NULL
+FROM test_validity WHERE v[1] = 0 AND v[2] = 0;
+----
+true
+
+# A row with no vector is not a point of the space: it is dropped rather than
+# counted as noise, so it cannot dilute the score.
+query I
+SELECT hdbscan_relative_validity(label, v, min_samples := 1) =
+       (SELECT hdbscan_relative_validity(label, v, min_samples := 1) FROM test_validity)
+FROM (SELECT label, v FROM test_validity UNION ALL SELECT 0, NULL);
+----
+true
+
+# The CPU and Vulkan MSTs are the same edge set, so they must score the same.
+query I
+SELECT hdbscan_relative_validity(label, v, min_samples := 1, backend := 'cpu') =
+       hdbscan_relative_validity(label, v, min_samples := 1) FROM test_validity;
+----
+true
+
+# An unknown named parameter is refused rather than silently ignored -- this
+# function shares no keyword vocabulary with the fit beyond the four it reads.
+statement error
+SELECT hdbscan_relative_validity(label, v, min_cluster_size := 5) FROM test_validity;
+----
+unknown parameter
+
+statement ok
+DROP TABLE test_validity;

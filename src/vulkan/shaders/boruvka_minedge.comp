@@ -1,0 +1,268 @@
+#version 450
+// K2 pass A — one dense Borůvka round's min-edge scan (doc/vulkan_backend_plan.md §3.3).
+//
+// For every pair (i, j) in different components it computes the mutual
+// reachability weight w = max(core[i], core[j], d(i,j) / alpha) and folds the
+// candidate (w, other endpoint) into point_best[] for BOTH endpoints, as a
+// packed 64-bit atomicMin:
+//
+//     point_best[v] = min over u of  (weight bits << 32) | u
+//
+// Distances are non-negative, so their IEEE bit pattern orders correctly as an
+// unsigned integer, and the atomicMin is a lexicographic (weight, index)
+// reduction: weight first, partner index as the deterministic tie-break.  The
+// host folds these per-vertex minima into per-component picks (§3.3 pass B) —
+// on the CPU, where the full undirected edge key (w, min(u,v), max(u,v)) fits
+// without packing; see vk_hdbscan.cpp for why that ordering must be the
+// component-level one.
+//
+// The pair space is swept as an upper triangle: workgroup (r, c) owns the
+// TILE_M x TILE_N block at rows r*TILE_M, columns c*TILE_N, and blocks with
+// c < r exit immediately (their pairs are covered by the transposed block).
+// Updating both endpoints from one visit halves the distance work per round
+// against a full sweep, which matters at 6 TFLOP a round.
+//
+// The distance accumulation is knn_tile.comp's, kept expression for expression:
+// a single `precise` fp32 accumulator per pair, walked in ascending k.  That is
+// not style, it is the contract — K1's core[] and this kernel's d(i,j) must be
+// the SAME number for the same pair, or the exact ties mutual reachability
+// produces in bulk (96% of MST edges take a core distance) would dissolve into
+// near-ties and the MST would stop matching the CPU's edge for edge.  Any
+// change to the arithmetic here must be mirrored in knn_tile.comp and
+// vice versa.
+//
+// Like K1 it contains no subgroup operation at all: the in-tile reduction uses
+// shared-memory 32-bit atomics (guaranteed in all Vulkan compute), in two
+// stages -- minimum weight first, then minimum partner index among candidates
+// carrying that weight -- so gl_SubgroupSize cannot affect the result on any
+// of the 8-, 32- and 64-wide local devices (§7.5).  Shared-memory 64-bit
+// atomics are deliberately not used: 2.4 says they are not guaranteed anywhere;
+// only the final per-row/per-column flush touches the (guaranteed) buffer
+// 64-bit atomic.
+
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_atomic_int64 : require
+
+layout(constant_id = 0) const uint TILE_M = 64; // rows per workgroup
+layout(constant_id = 1) const uint TILE_N = 64; // columns per workgroup
+layout(constant_id = 2) const uint TILE_K = 16; // n-chunk staged in shared
+// 0 euclidean, 1 sqeuclidean, 2 cosine, 3 l1 — matching ResolveDist's order.
+layout(constant_id = 3) const uint METRIC = 0;
+layout(constant_id = 4) const uint EXPANDED = 0;
+
+layout(local_size_x_id = 5) in;
+
+const uint SUB_N = TILE_N / 2u; // invocations across a tile row
+const uint ACC_DIFF2 = 0u;      // sum (a-b)^2
+const uint ACC_DOT = 1u;        // sum a*b
+const uint ACC_ABS = 2u;        // sum |a-b|
+
+layout(std430, binding = 0) readonly buffer XBuf { float x[]; };
+layout(std430, binding = 1) readonly buffer NormBuf { float norm2[]; };
+layout(std430, binding = 2) readonly buffer CoreBuf { float core[]; };
+// Component id per vertex, canonical and stable for the whole round; the host
+// re-uploads it between rounds.  Pairs with equal colours are not candidates,
+// which also excludes i == j without a special case.
+layout(std430, binding = 3) readonly buffer ColorBuf { uint color[]; };
+layout(std430, binding = 4) buffer BestBuf { uint64_t point_best[]; };
+
+layout(push_constant) uniform Params {
+    uint m;
+    uint n;
+    uint row_block0; // first row block of this dispatch (§8, watchdog tiling)
+    float alpha;     // divides the raw distance INSIDE the max — see PrimMST
+} pc;
+
+shared float As[TILE_K * (TILE_M + 1u)];
+shared float Bs[TILE_K * (TILE_N + 1u)];
+// The two-stage in-tile reduction.  Stage 1 takes the minimum weight per tile
+// row / tile column; stage 2 the minimum partner index among the candidates
+// that carry exactly that weight.  (min w, then min index) is precisely the
+// lexicographic order the packed atomic implements.
+shared uint RowW[TILE_M];
+shared uint RowJ[TILE_M];
+shared uint ColW[TILE_N];
+shared uint ColI[TILE_N];
+
+uint AccMode() {
+    if (METRIC == 3u) return ACC_ABS;
+    if (METRIC == 2u) return ACC_DOT;
+    return (EXPANDED != 0u) ? ACC_DOT : ACC_DIFF2;
+}
+
+// knn_tile.comp's Comparable, verbatim (see the header comment for why).
+float Comparable(float acc, uint i, uint j) {
+    if (METRIC == 3u) return acc; // l1
+    if (METRIC == 2u) {           // cosine, mirroring CosineFinish in distance.cpp
+        float na = norm2[i];
+        float nb = norm2[j];
+        if (na == 0.0 || nb == 0.0) return 0.0; // two zero vectors are identical
+        float cos_sim = acc / (sqrt(na) * sqrt(nb));
+        cos_sim = clamp(cos_sim, -1.0, 1.0);
+        return 1.0 - cos_sim;
+    }
+    if (EXPANDED != 0u) {
+        return max(norm2[i] + norm2[j] - 2.0 * acc, 0.0);
+    }
+    return acc; // already the squared distance
+}
+
+// The finished mutual reachability weight for a pair, as orderable bits.
+// The sqrt is K1's deferred one (euclidean selects on squares there because it
+// only needs the k-th VALUE; here every pair's true distance enters a max
+// against two core distances, so it is paid per pair).  Weights are >= 0, so
+// the bit pattern is monotone; a NaN (only possible from NaN input) has an
+// exponent of all ones and sorts after every finite weight, the safe direction.
+uint WeightBits(float acc, uint gi, uint gj) {
+    float cmp = Comparable(acc, gi, gj);
+    float d = (METRIC == 0u) ? sqrt(cmp) : cmp;
+    if (pc.alpha != 1.0) {
+        d = d / pc.alpha;
+    }
+    float w = max(max(core[gi], core[gj]), d);
+    return floatBitsToUint(w);
+}
+
+uint64_t Pack(uint wbits, uint idx) {
+    return (uint64_t(wbits) << 32) | uint64_t(idx);
+}
+
+void main() {
+    const uint lid = gl_LocalInvocationID.x;
+    const uint wg = gl_WorkGroupSize.x;
+    const uint row_block = pc.row_block0 + gl_WorkGroupID.x;
+    // groups_y spans [row_block0, total blocks) — see the host's dispatch — so
+    // most sub-diagonal blocks are never launched; this catches the corner the
+    // dispatch rectangle still covers.  Uniform per workgroup, so the barriers
+    // below are safe.
+    const uint col_block = pc.row_block0 + gl_WorkGroupID.y;
+    if (col_block < row_block) return;
+
+    const uint row0 = row_block * TILE_M;
+    const uint col0 = col_block * TILE_N;
+    if (row0 >= pc.m || col0 >= pc.m) return;
+    const uint acc_mode = AccMode();
+
+    for (uint e = lid; e < TILE_M; e += wg) {
+        RowW[e] = 0xFFFFFFFFu;
+        RowJ[e] = 0xFFFFFFFFu;
+    }
+    for (uint e = lid; e < TILE_N; e += wg) {
+        ColW[e] = 0xFFFFFFFFu;
+        ColI[e] = 0xFFFFFFFFu;
+    }
+    // No barrier needed here: the k-loop's own leading barrier orders these
+    // writes before any use, and the first use is after that loop entirely.
+
+    const uint tx = lid % SUB_N;
+    const uint ty = lid / SUB_N;
+    const uint mi0 = 2u * ty;
+    const uint nj0 = 2u * tx;
+
+    // `precise` is load-bearing, exactly as in knn_tile.comp: without it the
+    // three local drivers contract these into FMAs differently and the same
+    // pair gets three different distances.
+    precise float acc00 = 0.0, acc01 = 0.0, acc10 = 0.0, acc11 = 0.0;
+
+    for (uint k0 = 0u; k0 < pc.n; k0 += TILE_K) {
+        barrier(); // previous iteration's As/Bs are finished with
+
+        for (uint e = lid; e < TILE_M * TILE_K; e += wg) {
+            const uint mi = e / TILE_K;
+            const uint kk = e % TILE_K;
+            const uint gi = row0 + mi;
+            const uint gk = k0 + kk;
+            As[kk * (TILE_M + 1u) + mi] =
+                (gi < pc.m && gk < pc.n) ? x[gi * pc.n + gk] : 0.0;
+        }
+        for (uint e = lid; e < TILE_N * TILE_K; e += wg) {
+            const uint nj = e / TILE_K;
+            const uint kk = e % TILE_K;
+            const uint gj = col0 + nj;
+            const uint gk = k0 + kk;
+            Bs[kk * (TILE_N + 1u) + nj] =
+                (gj < pc.m && gk < pc.n) ? x[gj * pc.n + gk] : 0.0;
+        }
+        barrier();
+
+        for (uint kk = 0u; kk < TILE_K; ++kk) {
+            const float a0 = As[kk * (TILE_M + 1u) + mi0];
+            const float a1 = As[kk * (TILE_M + 1u) + mi0 + 1u];
+            const float b0 = Bs[kk * (TILE_N + 1u) + nj0];
+            const float b1 = Bs[kk * (TILE_N + 1u) + nj0 + 1u];
+            if (acc_mode == ACC_DIFF2) {
+                const float d00 = a0 - b0, d01 = a0 - b1;
+                const float d10 = a1 - b0, d11 = a1 - b1;
+                acc00 += d00 * d00;
+                acc01 += d01 * d01;
+                acc10 += d10 * d10;
+                acc11 += d11 * d11;
+            } else if (acc_mode == ACC_DOT) {
+                acc00 += a0 * b0;
+                acc01 += a0 * b1;
+                acc10 += a1 * b0;
+                acc11 += a1 * b1;
+            } else {
+                acc00 += abs(a0 - b0);
+                acc01 += abs(a0 - b1);
+                acc10 += abs(a1 - b0);
+                acc11 += abs(a1 - b1);
+            }
+        }
+    }
+    barrier(); // As/Bs done; the reduction arrays' init is also ordered by now
+
+    // This thread's four pairs.  A pair is a candidate when both endpoints are
+    // real, gj > gi (each undirected pair exactly once — the diagonal block
+    // holds both orientations), and the endpoints are in different components.
+    const uint gi0 = row0 + mi0, gi1 = gi0 + 1u;
+    const uint gj0 = col0 + nj0, gj1 = gj0 + 1u;
+    const bool vi0 = gi0 < pc.m, vi1 = gi1 < pc.m;
+    const bool vj0 = gj0 < pc.m, vj1 = gj1 < pc.m;
+    const uint ci0 = vi0 ? color[gi0] : 0u;
+    const uint ci1 = vi1 ? color[gi1] : 0u;
+    const uint cj0 = vj0 ? color[gj0] : 0u;
+    const uint cj1 = vj1 ? color[gj1] : 0u;
+
+    const bool p00 = vi0 && vj0 && gj0 > gi0 && ci0 != cj0;
+    const bool p01 = vi0 && vj1 && gj1 > gi0 && ci0 != cj1;
+    const bool p10 = vi1 && vj0 && gj0 > gi1 && ci1 != cj0;
+    const bool p11 = vi1 && vj1 && gj1 > gi1 && ci1 != cj1;
+
+    const uint w00 = p00 ? WeightBits(acc00, gi0, gj0) : 0xFFFFFFFFu;
+    const uint w01 = p01 ? WeightBits(acc01, gi0, gj1) : 0xFFFFFFFFu;
+    const uint w10 = p10 ? WeightBits(acc10, gi1, gj0) : 0xFFFFFFFFu;
+    const uint w11 = p11 ? WeightBits(acc11, gi1, gj1) : 0xFFFFFFFFu;
+
+    // Stage 1: minimum weight per tile row and per tile column.
+    if (p00 || p01) atomicMin(RowW[mi0], min(w00, w01));
+    if (p10 || p11) atomicMin(RowW[mi0 + 1u], min(w10, w11));
+    if (p00 || p10) atomicMin(ColW[nj0], min(w00, w10));
+    if (p01 || p11) atomicMin(ColW[nj0 + 1u], min(w01, w11));
+    barrier();
+
+    // Stage 2: minimum partner index among candidates at that weight.  At least
+    // the winning candidate matches its own row/column minimum, so the index
+    // slots always get written wherever the weight slots did.
+    if (p00 && w00 == RowW[mi0]) atomicMin(RowJ[mi0], gj0);
+    if (p01 && w01 == RowW[mi0]) atomicMin(RowJ[mi0], gj1);
+    if (p10 && w10 == RowW[mi0 + 1u]) atomicMin(RowJ[mi0 + 1u], gj0);
+    if (p11 && w11 == RowW[mi0 + 1u]) atomicMin(RowJ[mi0 + 1u], gj1);
+    if (p00 && w00 == ColW[nj0]) atomicMin(ColI[nj0], gi0);
+    if (p10 && w10 == ColW[nj0]) atomicMin(ColI[nj0], gi1);
+    if (p01 && w01 == ColW[nj0 + 1u]) atomicMin(ColI[nj0 + 1u], gi0);
+    if (p11 && w11 == ColW[nj0 + 1u]) atomicMin(ColI[nj0 + 1u], gi1);
+    barrier();
+
+    // Flush: one buffer atomic per live tile row/column.  Any real candidate
+    // pack is below the all-ones sentinel — the weight bits cannot be all ones
+    // (that is a negative NaN, and weights are non-negative) and the index is a
+    // vertex id, so an untouched slot stays exactly the sentinel the host
+    // filled it with.
+    if (lid < TILE_M && RowW[lid] != 0xFFFFFFFFu) {
+        atomicMin(point_best[row0 + lid], Pack(RowW[lid], RowJ[lid]));
+    }
+    if (lid < TILE_N && ColW[lid] != 0xFFFFFFFFu) {
+        atomicMin(point_best[col0 + lid], Pack(ColW[lid], ColI[lid]));
+    }
+}

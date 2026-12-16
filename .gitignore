@@ -1,0 +1,8 @@
+build/
+# Exported embedding vectors for the bench harnesses: hundreds of MB each, and
+# reproducible at any time with bench/build/export_vectors.
+bench/data/
+*.o
+*.so
+*.duckdb_extension
+.cache/

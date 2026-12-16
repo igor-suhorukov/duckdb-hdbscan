@@ -1,0 +1,229 @@
+#version 450
+// K3 — per-row sums of within-cluster distances, the reduction a medoid needs.
+//
+// This replaces the O(sum size^2 * n) loop of ComputeMedoids (postprocess.cpp:104),
+// which for every member p of a cluster sums d(p,q) over the cluster's other
+// members and keeps the p with the smallest sum.  Only the SUM is computed here;
+// the argmin is O(m) on the host, where the tie rule ("first member with the
+// minimum", i.e. the smallest original row index) is one line.
+//
+// doc/vulkan_backend_plan.md §3.8: "the same tiled-distance kernel as K1 with a
+// different reduction".  That is literal — everything above the merge step is
+// knn_tile.comp, expression for expression, and only the merge changes:
+//
+//     K1  keeps the k smallest distances in the row's queue
+//     K3  adds every same-cluster distance into the row's running sum
+//
+// LAYOUT.  The host gathers the clustered rows so that each cluster occupies a
+// CONTIGUOUS range, clusters in ascending label order and members in ascending
+// original row index.  X here is therefore already permuted: row t of this
+// kernel's X is order[t] of the caller's.  Two things follow, and both are the
+// reason for the permutation:
+//
+//   * a workgroup's rows touch a contiguous range of columns — the union of the
+//     ranges of the clusters they belong to — so it can skip every other column
+//     tile instead of sweeping all p.  bounds[t] holds its cluster's [begin,end)
+//     and the workgroup reads its own range from its first and last row;
+//   * "same cluster" is bounds[i].x == bounds[j].x, one comparison against a
+//     value already loaded.
+//
+// SUMMATION ORDER is the CPU's, deliberately.  Invocation `lid` owns row `lid`
+// for the whole kernel and adds candidates in ascending column, and columns
+// ascend with the original row index inside a cluster, so this accumulates the
+// same fp32 terms in the same order as postprocess.cpp's inner loop.  What can
+// still differ is each individual distance, by the reassociation of a different
+// n-reduction (~1e-7 relative), which is the same envelope K1 lives in.
+//
+// The cost of that choice is that each pair is computed twice, once for each
+// endpoint's row — the redundancy §3.8 notes the CPU has.  Halving it means one
+// pair's value landing in two different rows' sums, i.e. either float atomics
+// (not guaranteed in Vulkan, and order-dependent, so the result would stop being
+// reproducible) or a second pass.  Determinism is worth more than the factor of
+// two here; the pairs are FLOPs and this kernel is not FLOP-bound at any cluster
+// size that reaches it.
+//
+// Like K1 and K2 this contains no subgroup operation at all, so its result
+// cannot depend on gl_SubgroupSize (§7.5), and no atomic of any width: a row's
+// sum is private to one invocation from start to finish.
+
+// ---- specialization constants -------------------------------------------
+layout(constant_id = 0) const uint TILE_M = 32; // rows per workgroup
+layout(constant_id = 1) const uint TILE_N = 32; // columns per tile
+layout(constant_id = 2) const uint TILE_K = 32; // n-chunk staged in shared
+// 0 euclidean, 1 sqeuclidean, 2 cosine, 3 l1 — matching ResolveDist's order.
+layout(constant_id = 3) const uint METRIC = 0;
+layout(constant_id = 4) const uint EXPANDED = 0;
+
+layout(local_size_x_id = 5) in;
+
+const uint SUB_N = TILE_N / 2u; // invocations across a tile row
+const uint ACC_DIFF2 = 0u;      // sum (a-b)^2
+const uint ACC_DOT = 1u;        // sum a*b
+const uint ACC_ABS = 2u;        // sum |a-b|
+
+layout(std430, binding = 0) readonly buffer XBuf { float x[]; };
+layout(std430, binding = 1) readonly buffer NormBuf { float norm2[]; };
+// bounds[t] = [begin, end) of t's cluster, in this kernel's row numbering.
+// Serves as both the column-range hint and the same-cluster mask.
+layout(std430, binding = 2) readonly buffer BoundsBuf { uvec2 bounds[]; };
+layout(std430, binding = 3) writeonly buffer SumBuf { float rowsum[]; };
+
+layout(push_constant) uniform Params {
+    uint p;          // gathered rows — clustered points in clusters of size >= 2
+    uint n;
+    uint row_block0; // first row block of this dispatch (§8, watchdog tiling)
+} pc;
+
+// +1 on the minor axis so that a column of As/Bs walks banks rather than
+// hammering one, exactly as in knn_tile.comp.
+shared float As[TILE_K * (TILE_M + 1u)];
+shared float Bs[TILE_K * (TILE_N + 1u)];
+shared float Cs[TILE_M * TILE_N];
+
+uint AccMode() {
+    if (METRIC == 3u) return ACC_ABS;
+    if (METRIC == 2u) return ACC_DOT;
+    return (EXPANDED != 0u) ? ACC_DOT : ACC_DIFF2;
+}
+
+// knn_tile.comp's Comparable, verbatim.  Any change to the arithmetic in either
+// file has to be mirrored in the other and in boruvka_minedge.comp: the three
+// kernels must agree on d(i,j) to the bit.
+float Comparable(float acc, uint i, uint j) {
+    if (METRIC == 3u) return acc; // l1
+    if (METRIC == 2u) {           // cosine, mirroring CosineFinish in distance.cpp
+        float na = norm2[i];
+        float nb = norm2[j];
+        if (na == 0.0 || nb == 0.0) return 0.0; // two zero vectors are identical
+        float cos_sim = acc / (sqrt(na) * sqrt(nb));
+        cos_sim = clamp(cos_sim, -1.0, 1.0);
+        return 1.0 - cos_sim;
+    }
+    if (EXPANDED != 0u) {
+        // §8's clamp is load-bearing: cancellation drives this below zero for
+        // near-duplicate points, and a negative here becomes NaN in the sqrt.
+        return max(norm2[i] + norm2[j] - 2.0 * acc, 0.0);
+    }
+    return acc; // already the squared distance
+}
+
+// The metric's own value, which is what ComputeMedoids sums.  K1 can defer the
+// sqrt because it only needs the k-th smallest VALUE and squaring is monotone;
+// a sum of squares is not a sum of distances, so it is paid here per pair.
+float Distance(float acc, uint i, uint j) {
+    float cmp = Comparable(acc, i, j);
+    return (METRIC == 0u) ? sqrt(cmp) : cmp;
+}
+
+void main() {
+    const uint lid = gl_LocalInvocationID.x;
+    const uint wg = gl_WorkGroupSize.x;
+    const uint row0 = (pc.row_block0 + gl_WorkGroupID.x) * TILE_M;
+    if (row0 >= pc.p) return; // uniform per workgroup, so the barriers stay safe
+    const uint acc_mode = AccMode();
+
+    // The column range this workgroup has to sweep: from the start of its first
+    // row's cluster to the end of its last row's.  Clusters are contiguous and
+    // in one ascending order, so every column that can pair with any row of the
+    // block lies in between, and everything outside is provably a different
+    // cluster.  Both reads are workgroup-uniform.
+    const uint last_row = min(row0 + TILE_M, pc.p) - 1u;
+    const uint col_lo = bounds[row0].x;
+    const uint col_hi = bounds[last_row].y;
+    const uint col_first = (col_lo / TILE_N) * TILE_N;
+
+    const uint tx = lid % SUB_N;
+    const uint ty = lid / SUB_N;
+    const uint mi0 = 2u * ty;
+    const uint nj0 = 2u * tx;
+
+    // This row's running sum, private to the invocation that owns the row.  No
+    // shared array, no atomic: nothing else ever writes it.
+    float sum = 0.0;
+    uint gbeg = 0u, gend = 0u;
+    if (lid < TILE_M && row0 + lid < pc.p) {
+        gbeg = bounds[row0 + lid].x;
+        gend = bounds[row0 + lid].y;
+    }
+
+    for (uint col0 = col_first; col0 < col_hi; col0 += TILE_N) {
+        // `precise` is load-bearing for the same reason as in knn_tile.comp:
+        // without it the local drivers contract these into FMAs differently and
+        // one pair gets three different distances.  A fit's answer must not
+        // depend on whose GPU ran it.
+        precise float acc00 = 0.0, acc01 = 0.0, acc10 = 0.0, acc11 = 0.0;
+
+        for (uint k0 = 0u; k0 < pc.n; k0 += TILE_K) {
+            barrier(); // previous iteration's As/Bs are finished with
+
+            // Rows past p and columns past n are zero-filled: with a = b = 0
+            // every accumulator mode contributes exactly 0, and the out-of-range
+            // rows are masked below anyway.
+            for (uint e = lid; e < TILE_M * TILE_K; e += wg) {
+                const uint mi = e / TILE_K;
+                const uint kk = e % TILE_K;
+                const uint gi = row0 + mi;
+                const uint gk = k0 + kk;
+                As[kk * (TILE_M + 1u) + mi] =
+                    (gi < pc.p && gk < pc.n) ? x[gi * pc.n + gk] : 0.0;
+            }
+            for (uint e = lid; e < TILE_N * TILE_K; e += wg) {
+                const uint nj = e / TILE_K;
+                const uint kk = e % TILE_K;
+                const uint gj = col0 + nj;
+                const uint gk = k0 + kk;
+                Bs[kk * (TILE_N + 1u) + nj] =
+                    (gj < pc.p && gk < pc.n) ? x[gj * pc.n + gk] : 0.0;
+            }
+            barrier();
+
+            for (uint kk = 0u; kk < TILE_K; ++kk) {
+                const float a0 = As[kk * (TILE_M + 1u) + mi0];
+                const float a1 = As[kk * (TILE_M + 1u) + mi0 + 1u];
+                const float b0 = Bs[kk * (TILE_N + 1u) + nj0];
+                const float b1 = Bs[kk * (TILE_N + 1u) + nj0 + 1u];
+                if (acc_mode == ACC_DIFF2) {
+                    const float d00 = a0 - b0, d01 = a0 - b1;
+                    const float d10 = a1 - b0, d11 = a1 - b1;
+                    acc00 += d00 * d00;
+                    acc01 += d01 * d01;
+                    acc10 += d10 * d10;
+                    acc11 += d11 * d11;
+                } else if (acc_mode == ACC_DOT) {
+                    acc00 += a0 * b0;
+                    acc01 += a0 * b1;
+                    acc10 += a1 * b0;
+                    acc11 += a1 * b1;
+                } else {
+                    acc00 += abs(a0 - b0);
+                    acc01 += abs(a0 - b1);
+                    acc10 += abs(a1 - b0);
+                    acc11 += abs(a1 - b1);
+                }
+            }
+        }
+
+        barrier(); // Cs from the previous column tile has been consumed
+        Cs[(mi0) * TILE_N + nj0] = acc00;
+        Cs[(mi0) * TILE_N + nj0 + 1u] = acc01;
+        Cs[(mi0 + 1u) * TILE_N + nj0] = acc10;
+        Cs[(mi0 + 1u) * TILE_N + nj0 + 1u] = acc11;
+        barrier();
+
+        // The merge: ascending column, so the terms arrive in the order
+        // postprocess.cpp adds them.
+        if (lid < TILE_M && row0 + lid < pc.p) {
+            const uint gi = row0 + lid;
+            for (uint jj = 0u; jj < TILE_N; ++jj) {
+                const uint gj = col0 + jj;
+                if (gj < gbeg || gj >= gend) continue; // other cluster, or past p
+                if (gj == gi) continue;                // self, as on the CPU
+                sum += Distance(Cs[lid * TILE_N + jj], gi, gj);
+            }
+        }
+    }
+
+    if (lid < TILE_M && row0 + lid < pc.p) {
+        rowsum[row0 + lid] = sum;
+    }
+}

@@ -1,0 +1,142 @@
+# name: test/sql/hdbscan_vulkan.test
+# description: cpu-vs-vulkan agreement through the real SQL surface (Phase 4)
+# group: [hdbscan]
+#
+# Gated on an environment variable rather than on a device probe, because
+# sqllogictest cannot branch on one and `backend := 'vulkan'` is deliberately an
+# error where there is no device (that is the point of asking for it by name).
+# Run it with:
+#
+#   HDBSCAN_TEST_VULKAN=1 make test
+#
+# lavapipe makes this a GPU-free CI test (§7.1):
+#
+#   VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json \
+#   HDBSCAN_TEST_VULKAN=1 make test
+#
+# What it asserts is what §5.3c established the two arms owe each other: the
+# same *partition*, up to cluster ids -- which permute for free, because
+# ULP-different MST weights reorder BuildDendrogram's sort and with it the order
+# clusters are discovered in.  Every comparison below is therefore over a
+# canonical relabelling, each cluster renamed to its smallest key.  Probability
+# is not compared: a difference in the MST edge weight can change the
+# probability without changing the partition.
+
+require hdbscan
+
+require-env HDBSCAN_TEST_VULKAN
+
+# A device has to exist for the rest of this file to mean anything.
+query I
+SELECT count(*) > 0 FROM hdbscan_vulkan_devices();
+----
+true
+
+# Three separated blobs with enough rows and dimensions to exercise a real tile.
+# The row count is not arbitrary: K3 has a profitability gate on Σ sizeᶜ² / p
+# (§5.5b, raised to 1024 by §5.7), and clusters below it send the medoid pass to
+# the CPU -- where this file's medoid assertion would compare the CPU against
+# itself and pass without testing anything.  3 300 rows in three blobs put that
+# ratio at ~1 100, and the query below fails loudly if that ever stops holding.
+statement ok
+CREATE TABLE vk_blobs AS
+SELECT i AS id,
+       list_transform(range(48),
+                      lambda d: (((i % 3) * 8) + ((hash(i * 97 + d) % 1000) / 1000.0))::FLOAT) AS embedding
+FROM range(3300) t(i);
+
+statement ok
+CREATE TABLE vk_cpu AS
+SELECT key, CASE WHEN label < 0 THEN -1 ELSE min(key) OVER (PARTITION BY label) END AS cluster
+FROM (SELECT UNNEST(hdbscan(id, embedding, min_cluster_size := 10, backend := 'cpu'),
+                    recursive := true) FROM vk_blobs);
+
+statement ok
+CREATE TABLE vk_gpu AS
+SELECT key, CASE WHEN label < 0 THEN -1 ELSE min(key) OVER (PARTITION BY label) END AS cluster
+FROM (SELECT UNNEST(hdbscan(id, embedding, min_cluster_size := 10, backend := 'vulkan'),
+                    recursive := true) FROM vk_blobs);
+
+# The partitions are identical, point for point
+query I
+SELECT count(*) FROM (SELECT * FROM vk_cpu EXCEPT SELECT * FROM vk_gpu);
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM vk_gpu EXCEPT SELECT * FROM vk_cpu);
+----
+0
+
+# ...including which points are noise
+query I
+SELECT (SELECT count(*) FROM vk_cpu WHERE cluster = -1) = (SELECT count(*) FROM vk_gpu WHERE cluster = -1);
+----
+true
+
+statement ok
+SET hdbscan_vulkan_device = '';
+
+# The fixture really does clear K3's profitability gate, so the comparison below
+# is GPU-against-CPU rather than CPU-against-CPU.  If the gate is raised past
+# this, grow the blobs -- do not delete this check.
+query I
+SELECT sum(sz * sz)::DOUBLE / sum(sz) >= 1024 FROM (
+  SELECT count(*) AS sz
+  FROM (SELECT UNNEST(hdbscan(id, embedding, min_cluster_size := 10, backend := 'cpu'),
+                      recursive := true) FROM vk_blobs)
+  WHERE label >= 0 GROUP BY label);
+----
+true
+
+# The medoid pass (K3) agrees too -- an exact set of rows, so no tolerance
+# applies: either the two implementations name the same members or they do not.
+
+query I
+SELECT count(*) FROM (
+  SELECT key FROM (SELECT UNNEST(hdbscan(id, embedding, min_cluster_size := 10,
+                                         calculate_medoid := true, backend := 'cpu'),
+                                 recursive := true) FROM vk_blobs) WHERE is_medoid
+  EXCEPT
+  SELECT key FROM (SELECT UNNEST(hdbscan(id, embedding, min_cluster_size := 10,
+                                         calculate_medoid := true, backend := 'vulkan'),
+                                 recursive := true) FROM vk_blobs) WHERE is_medoid
+);
+----
+0
+
+# Naming a device through the setting works, and that device agrees too.  Index
+# 0 rather than a name because SET takes no subquery -- and it is the more
+# interesting case anyway: the automatic ranking prefers a discrete GPU, so on a
+# multi-device machine this deliberately runs somewhere else (§7.5's
+# width-independence property, asserted here rather than only in the bench).
+statement ok
+SET hdbscan_vulkan_device = '0';
+
+query I
+SELECT count(*) FROM (
+  SELECT * FROM vk_cpu
+  EXCEPT
+  SELECT key, CASE WHEN label < 0 THEN -1 ELSE min(key) OVER (PARTITION BY label) END
+  FROM (SELECT UNNEST(hdbscan(id, embedding, min_cluster_size := 10, backend := 'vulkan'),
+                      recursive := true) FROM vk_blobs)
+);
+----
+0
+
+# A device that does not exist is an error rather than a silent CPU fit
+statement ok
+SET hdbscan_vulkan_device = 'no-such-device';
+
+statement error
+SELECT hdbscan(id, embedding, backend := 'vulkan') FROM vk_blobs;
+----
+Vulkan backend requested but not available
+
+# ...but `auto` still answers, on the CPU
+statement ok
+SELECT count(*) FROM (SELECT UNNEST(hdbscan(id, embedding, min_cluster_size := 10),
+                                    recursive := true) FROM vk_blobs);
+
+statement ok
+RESET hdbscan_vulkan_device;

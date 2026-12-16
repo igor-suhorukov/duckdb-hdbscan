@@ -1,0 +1,191 @@
+#version 450
+// K2 pass A on cooperative matrices — the other half of §7.7's experimental
+// arm.  Everything said at the top of knn_tile_cm.comp applies: fp16 inputs
+// and the expanded distance form are the entry price of the matrix unit
+// (§5.1b), this is opt-in through DUCKDB_HDBSCAN_VULKAN_COOPMAT=1, and it is
+// deterministic per driver rather than across drivers.
+//
+// The A/B needs the ARM to be coherent, not just the kernel: a fit whose
+// core[] came from fp16 dots but whose pairwise distances were fp32 would be
+// a hybrid nothing would ever ship (the same argument bench/stage_timing's
+// drift mode makes).  So this kernel accumulates the dot tile with exactly
+// knn_tile_cm.comp's staging, subtile mapping and coopMatMulAdd chain — same
+// shapes, same k order — which makes d(i,j) here bit-identical to the dots
+// under that kernel's core[], preserving the exact ties mutual reachability
+// lives on WITHIN the coopmat arm, exactly as the scalar pair of kernels
+// preserves them within the fp32 arm.
+//
+// The sweep, the candidate rules and the two-stage shared-u32 reduction are
+// boruvka_minedge.comp's; only the pair values come from a shared fp32 dot
+// tile instead of per-thread registers, so the reduction walks the tile in
+// strides and recomputes the cheap weight transform once per stage rather
+// than caching a 16 KB weight tile.
+
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_atomic_int64 : require
+
+const uint TILE = 64u;
+const uint CM = 16u;
+const uint SUBTILES = (TILE / CM) * (TILE / CM); // 16
+const uint SUBTILES_PER_SG = 1u; // see knn_tile_cm.comp on the workgroup contract
+
+// 0 euclidean, 1 sqeuclidean, 2 cosine.  l1 is refused on the host (2.5).
+layout(constant_id = 0) const uint METRIC = 0;
+layout(local_size_x_id = 1) in;
+
+layout(std430, binding = 0) readonly buffer XBuf { float x[]; };
+layout(std430, binding = 1) readonly buffer NormBuf { float norm2[]; };
+layout(std430, binding = 2) readonly buffer CoreBuf { float core[]; };
+layout(std430, binding = 3) readonly buffer ColorBuf { uint color[]; };
+layout(std430, binding = 4) buffer BestBuf { uint64_t point_best[]; };
+
+layout(push_constant) uniform Params {
+    uint m;
+    uint n;
+    uint row_block0;
+    float alpha;
+} pc;
+
+shared float16_t As16[TILE * CM];
+shared float16_t Bs16[CM * TILE];
+shared float Cs[TILE * TILE];
+shared uint RowW[TILE];
+shared uint RowJ[TILE];
+shared uint ColW[TILE];
+shared uint ColI[TILE];
+
+float Comparable(float dot, uint i, uint j) {
+    if (METRIC == 2u) {
+        float na = norm2[i];
+        float nb = norm2[j];
+        if (na == 0.0 || nb == 0.0) return 0.0;
+        float cos_sim = dot / (sqrt(na) * sqrt(nb));
+        cos_sim = clamp(cos_sim, -1.0, 1.0);
+        return 1.0 - cos_sim;
+    }
+    return max(norm2[i] + norm2[j] - 2.0 * dot, 0.0);
+}
+
+uint WeightBits(float dot, uint gi, uint gj) {
+    float cmp = Comparable(dot, gi, gj);
+    float d = (METRIC == 0u) ? sqrt(cmp) : cmp;
+    if (pc.alpha != 1.0) {
+        d = d / pc.alpha;
+    }
+    float w = max(max(core[gi], core[gj]), d);
+    return floatBitsToUint(w);
+}
+
+uint64_t Pack(uint wbits, uint idx) {
+    return (uint64_t(wbits) << 32) | uint64_t(idx);
+}
+
+void main() {
+    const uint lid = gl_LocalInvocationID.x;
+    const uint wg = gl_WorkGroupSize.x;
+    const uint row_block = pc.row_block0 + gl_WorkGroupID.x;
+    const uint col_block = pc.row_block0 + gl_WorkGroupID.y;
+    if (col_block < row_block) return;
+
+    const uint row0 = row_block * TILE;
+    const uint col0 = col_block * TILE;
+    if (row0 >= pc.m || col0 >= pc.m) return;
+
+    for (uint e = lid; e < TILE; e += wg) {
+        RowW[e] = 0xFFFFFFFFu;
+        RowJ[e] = 0xFFFFFFFFu;
+        ColW[e] = 0xFFFFFFFFu;
+        ColI[e] = 0xFFFFFFFFu;
+    }
+    // Ordered before use by the k-loop's leading barrier, as in the scalar kernel.
+
+    coopmat<float16_t, gl_ScopeSubgroup, CM, CM, gl_MatrixUseA> a;
+    coopmat<float16_t, gl_ScopeSubgroup, CM, CM, gl_MatrixUseB> b;
+    coopmat<float, gl_ScopeSubgroup, CM, CM, gl_MatrixUseAccumulator> acc[SUBTILES_PER_SG];
+    for (uint t = 0u; t < SUBTILES_PER_SG; ++t) {
+        acc[t] = coopmat<float, gl_ScopeSubgroup, CM, CM, gl_MatrixUseAccumulator>(0.0);
+    }
+
+    for (uint k0 = 0u; k0 < pc.n; k0 += CM) {
+        barrier();
+
+        for (uint e = lid; e < TILE * CM; e += wg) {
+            const uint mi = e / CM;
+            const uint kk = e % CM;
+            const uint gi = row0 + mi;
+            const uint gk = k0 + kk;
+            As16[mi * CM + kk] =
+                (gi < pc.m && gk < pc.n) ? float16_t(x[gi * pc.n + gk]) : float16_t(0.0);
+        }
+        for (uint e = lid; e < CM * TILE; e += wg) {
+            const uint kk = e / TILE;
+            const uint nj = e % TILE;
+            const uint gj = col0 + nj;
+            const uint gk = k0 + kk;
+            Bs16[kk * TILE + nj] =
+                (gj < pc.m && gk < pc.n) ? float16_t(x[gj * pc.n + gk]) : float16_t(0.0);
+        }
+        barrier();
+
+        for (uint t = 0u; t < SUBTILES_PER_SG; ++t) {
+            const uint st = gl_SubgroupID * SUBTILES_PER_SG + t;
+            if (st < SUBTILES) {
+                const uint sr = st / (TILE / CM);
+                const uint sc = st % (TILE / CM);
+                coopMatLoad(a, As16, sr * CM * CM, CM, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(b, Bs16, sc * CM, TILE, gl_CooperativeMatrixLayoutRowMajor);
+                acc[t] = coopMatMulAdd(a, b, acc[t]);
+            }
+        }
+    }
+
+    for (uint t = 0u; t < SUBTILES_PER_SG; ++t) {
+        const uint st = gl_SubgroupID * SUBTILES_PER_SG + t;
+        if (st < SUBTILES) {
+            const uint sr = st / (TILE / CM);
+            const uint sc = st % (TILE / CM);
+            coopMatStore(acc[t], Cs, sr * CM * TILE + sc * CM, TILE,
+                         gl_CooperativeMatrixLayoutRowMajor);
+        }
+    }
+    barrier(); // Cs complete; the reduction arrays' init is also ordered by now
+
+    // Stage 1: minimum weight per tile row and per tile column.
+    for (uint e = lid; e < TILE * TILE; e += wg) {
+        const uint mi = e / TILE;
+        const uint nj = e % TILE;
+        const uint gi = row0 + mi;
+        const uint gj = col0 + nj;
+        if (gi >= pc.m || gj >= pc.m || gj <= gi || color[gi] == color[gj]) continue;
+        const uint wb = WeightBits(Cs[e], gi, gj);
+        atomicMin(RowW[mi], wb);
+        atomicMin(ColW[nj], wb);
+    }
+    barrier();
+
+    // Stage 2: minimum partner index among candidates at that weight.  The
+    // weight transform is recomputed — a few flops against a second 16 KB
+    // shared tile.
+    for (uint e = lid; e < TILE * TILE; e += wg) {
+        const uint mi = e / TILE;
+        const uint nj = e % TILE;
+        const uint gi = row0 + mi;
+        const uint gj = col0 + nj;
+        if (gi >= pc.m || gj >= pc.m || gj <= gi || color[gi] == color[gj]) continue;
+        const uint wb = WeightBits(Cs[e], gi, gj);
+        if (wb == RowW[mi]) atomicMin(RowJ[mi], gj);
+        if (wb == ColW[nj]) atomicMin(ColI[nj], gi);
+    }
+    barrier();
+
+    if (lid < TILE && RowW[lid] != 0xFFFFFFFFu) {
+        atomicMin(point_best[row0 + lid], Pack(RowW[lid], RowJ[lid]));
+    }
+    if (lid < TILE && ColW[lid] != 0xFFFFFFFFu) {
+        atomicMin(point_best[col0 + lid], Pack(ColW[lid], ColI[lid]));
+    }
+}

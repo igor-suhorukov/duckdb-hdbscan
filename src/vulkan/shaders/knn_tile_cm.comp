@@ -1,0 +1,184 @@
+#version 450
+// K1 on cooperative matrices — the §7.7 A/B's experimental arm, not a default.
+//
+// §5.1b measured that the only local device with VK_KHR_cooperative_matrix (the
+// RTX 5080) exposes NO fp32-input shape: every fp32-accumulating shape takes
+// fp16 A/B.  So a coopmat kernel is forced into two things at once:
+//
+//   * fp16 INPUTS — X is quantised to float16_t on staging, which carries
+//     ~5e-4 relative error into every dot product; and
+//   * the EXPANDED distance form — a matrix unit computes X·Xᵀ, so euclidean
+//     becomes ‖a‖²+‖b‖²−2a·b with all of §8's cancellation on top of the
+//     quantisation.  (The norms are computed on the host from the fp32 data,
+//     so they at least are exact.)
+//
+// This kernel exists to measure what that does to a real fit (§7.7: "report
+// how many points change label"), and what it buys in return.  It is reached
+// only through DUCKDB_HDBSCAN_VULKAN_COOPMAT=1 on a device advertising the
+// 16x16x16 f16/f16→f32 subgroup shape; l1 does not reduce to a dot product
+// (2.5) and never comes here.
+//
+// Unlike knn_tile.comp this kernel is inherently subgroup-scoped — the
+// fragments live spread across a subgroup — so §7.5's width-independence
+// guarantee does not extend to it, and per-driver MMA accumulation order
+// replaces `precise` ordering.  Within one driver it is deterministic; across
+// drivers it need not be.  All of which is fine for an experiment and none of
+// which would be fine for the default path.
+//
+// Layout: a workgroup of NUM_SUBGROUPS subgroups owns a TILE x TILE output
+// block and streams column tiles, exactly like knn_tile.comp.  Each k-step
+// stages a TILE x CM strip of rows and a CM x TILE strip of columns as fp16;
+// each subgroup then advances SUBTILES_PER_SG of the (TILE/CM)² accumulator
+// subtiles.  The dot tile lands in shared fp32 and the per-row top-k merge is
+// knn_tile.comp's, expression for expression.
+
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+
+const uint TILE = 64u; // output tile edge
+const uint CM = 16u;   // cooperative matrix M = N = K (the §5.1b 16x16x16 shape)
+const uint SUBTILES = (TILE / CM) * (TILE / CM); // 16
+// The host sizes the workgroup as SUBTILES / SUBTILES_PER_SG subgroups
+// (kCmSubgroups x the measured subgroup width), so the mapping below covers
+// all 16 subtiles exactly.  A driver that subdivided the workgroup differently
+// would leave subtiles uncomputed — loudly, since every harness checks the
+// edge set — but none of the local drivers does.  One subtile per subgroup was
+// the fastest of {1, 2, 4} on the RTX 5080 (§5.4): each subtile's MMA chain is
+// self-contained, so this dial moves occupancy and nothing else — at 4 the
+// kernel was SLOWER than the scalar fp32 one, at 1 it finally beats it.
+const uint SUBTILES_PER_SG = 1u;
+
+layout(constant_id = 0) const uint K_CAP = 32;
+// 0 euclidean, 1 sqeuclidean, 2 cosine.  l1 is refused on the host (2.5).
+layout(constant_id = 1) const uint METRIC = 0;
+layout(local_size_x_id = 2) in;
+
+layout(std430, binding = 0) readonly buffer XBuf { float x[]; };
+layout(std430, binding = 1) readonly buffer NormBuf { float norm2[]; };
+layout(std430, binding = 2) writeonly buffer CoreBuf { float core[]; };
+
+layout(push_constant) uniform Params {
+    uint m;
+    uint n;
+    uint k;          // min_samples
+    uint row_block0; // first row block of this dispatch (§8, watchdog tiling)
+} pc;
+
+shared float16_t As16[TILE * CM]; // [row][k], stride CM
+shared float16_t Bs16[CM * TILE]; // [k][col], stride TILE
+shared float Cs[TILE * TILE];     // the dot tile, [row][col]
+shared float Topk[TILE * K_CAP];
+
+// knn_tile.comp's Comparable, restricted to what a dot product can express:
+// cosine directly, euclidean and sqeuclidean through the expanded form with
+// §8's load-bearing clamp.
+float Comparable(float dot, uint i, uint j) {
+    if (METRIC == 2u) {
+        float na = norm2[i];
+        float nb = norm2[j];
+        if (na == 0.0 || nb == 0.0) return 0.0;
+        float cos_sim = dot / (sqrt(na) * sqrt(nb));
+        cos_sim = clamp(cos_sim, -1.0, 1.0);
+        return 1.0 - cos_sim;
+    }
+    return max(norm2[i] + norm2[j] - 2.0 * dot, 0.0);
+}
+
+void main() {
+    const uint lid = gl_LocalInvocationID.x;
+    const uint wg = gl_WorkGroupSize.x;
+    const uint row0 = (pc.row_block0 + gl_WorkGroupID.x) * TILE;
+    const uint k = min(pc.k, K_CAP);
+
+    const float inf = uintBitsToFloat(0x7F800000u);
+    for (uint e = lid; e < TILE * K_CAP; e += wg) {
+        Topk[e] = inf;
+    }
+    barrier();
+
+    coopmat<float16_t, gl_ScopeSubgroup, CM, CM, gl_MatrixUseA> a;
+    coopmat<float16_t, gl_ScopeSubgroup, CM, CM, gl_MatrixUseB> b;
+    coopmat<float, gl_ScopeSubgroup, CM, CM, gl_MatrixUseAccumulator> acc[SUBTILES_PER_SG];
+
+    for (uint col0 = 0u; col0 < pc.m; col0 += TILE) {
+        for (uint t = 0u; t < SUBTILES_PER_SG; ++t) {
+            acc[t] = coopmat<float, gl_ScopeSubgroup, CM, CM, gl_MatrixUseAccumulator>(0.0);
+        }
+
+        for (uint k0 = 0u; k0 < pc.n; k0 += CM) {
+            barrier(); // previous iteration's strips (and, first time, Topk/Cs) are done with
+
+            // Stage both strips as fp16 — the quantisation this kernel exists
+            // to measure.  Out-of-range rows/columns/dims stage exact zeros,
+            // which contribute exactly zero to any dot.
+            for (uint e = lid; e < TILE * CM; e += wg) {
+                const uint mi = e / CM;
+                const uint kk = e % CM;
+                const uint gi = row0 + mi;
+                const uint gk = k0 + kk;
+                As16[mi * CM + kk] =
+                    (gi < pc.m && gk < pc.n) ? float16_t(x[gi * pc.n + gk]) : float16_t(0.0);
+            }
+            for (uint e = lid; e < CM * TILE; e += wg) {
+                const uint kk = e / TILE;
+                const uint nj = e % TILE;
+                const uint gj = col0 + nj;
+                const uint gk = k0 + kk;
+                Bs16[kk * TILE + nj] =
+                    (gj < pc.m && gk < pc.n) ? float16_t(x[gj * pc.n + gk]) : float16_t(0.0);
+            }
+            barrier();
+
+            for (uint t = 0u; t < SUBTILES_PER_SG; ++t) {
+                const uint st = gl_SubgroupID * SUBTILES_PER_SG + t;
+                if (st < SUBTILES) {
+                    const uint sr = st / (TILE / CM);
+                    const uint sc = st % (TILE / CM);
+                    coopMatLoad(a, As16, sr * CM * CM, CM, gl_CooperativeMatrixLayoutRowMajor);
+                    coopMatLoad(b, Bs16, sc * CM, TILE, gl_CooperativeMatrixLayoutRowMajor);
+                    acc[t] = coopMatMulAdd(a, b, acc[t]);
+                }
+            }
+        }
+
+        for (uint t = 0u; t < SUBTILES_PER_SG; ++t) {
+            const uint st = gl_SubgroupID * SUBTILES_PER_SG + t;
+            if (st < SUBTILES) {
+                const uint sr = st / (TILE / CM);
+                const uint sc = st % (TILE / CM);
+                coopMatStore(acc[t], Cs, sr * CM * TILE + sc * CM, TILE,
+                             gl_CooperativeMatrixLayoutRowMajor);
+            }
+        }
+        barrier(); // every subtile of Cs is written
+
+        // knn_tile.comp's merge, verbatim but for Comparable's input being a dot.
+        if (lid < TILE && row0 + lid < pc.m) {
+            const uint gi = row0 + lid;
+            const uint base = lid * K_CAP;
+            float thr = Topk[base + k - 1u];
+            for (uint jj = 0u; jj < TILE; ++jj) {
+                const uint gj = col0 + jj;
+                if (gj >= pc.m || gj == gi) continue;
+                const float d = Comparable(Cs[lid * TILE + jj], gi, gj);
+                if (!(d < thr)) continue;
+                uint p = k - 1u;
+                for (uint s = 0u; s < K_CAP; ++s) {
+                    if (p == 0u || !(Topk[base + p - 1u] > d)) break;
+                    Topk[base + p] = Topk[base + p - 1u];
+                    p -= 1u;
+                }
+                Topk[base + p] = d;
+                thr = Topk[base + k - 1u];
+            }
+        }
+    }
+
+    barrier();
+    if (lid < TILE && row0 + lid < pc.m) {
+        const float best = Topk[lid * K_CAP + k - 1u];
+        core[row0 + lid] = (METRIC == 0u) ? sqrt(best) : best;
+    }
+}

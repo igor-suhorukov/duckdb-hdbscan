@@ -1,0 +1,24 @@
+#version 450
+// Reports the subgroup width a compute shader actually runs at.
+//
+// VkPhysicalDeviceSubgroupProperties::subgroupSize is the width the driver
+// *reports*, and it is not always the width you get: RADV advertises 64 and
+// then compiles compute shaders as wave32 under RADV_PERFTEST=cswave32, without
+// the reported property moving.  §7.5 is a claim about the width the kernel ran
+// at, so it has to be read from inside a kernel.
+//
+// gl_NumSubgroups comes back too, because the interesting failure is a
+// workgroup that is split into more subgroups than the author assumed.
+
+#extension GL_KHR_shader_subgroup_basic : require
+
+layout(local_size_x_id = 0) in;
+
+layout(std430, binding = 0) buffer OutBuf { uint result[]; };
+
+void main() {
+    if (gl_LocalInvocationID.x == 0u) {
+        result[0] = gl_SubgroupSize;
+        result[1] = gl_NumSubgroups;
+    }
+}
