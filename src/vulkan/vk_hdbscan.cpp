@@ -19,33 +19,32 @@ namespace vk {
 
 namespace {
 
-// SPIR-V, compiled by glslc at build time and embedded as words (§3.6: no
-// runtime compiler, no shader files to ship).
+// Bundled SPIR-V words are compiled directly into the extension.
 const uint32_t kKnnTileSpv[] = {
-#include "knn_tile.spv.inc"
+#include "shaders/compiled/knn_tile.spv.inc"
 };
 
 const uint32_t kBoruvkaMinEdgeSpv[] = {
-#include "boruvka_minedge.spv.inc"
+#include "shaders/compiled/boruvka_minedge.spv.inc"
 };
 
 // §7.7's experimental arm (fp16-input cooperative matrices); see the shader
 // headers for why it exists and why it can never be the default.
 const uint32_t kKnnTileCmSpv[] = {
-#include "knn_tile_cm.spv.inc"
+#include "shaders/compiled/knn_tile_cm.spv.inc"
 };
 
 const uint32_t kBoruvkaMinEdgeCmSpv[] = {
-#include "boruvka_minedge_cm.spv.inc"
+#include "shaders/compiled/boruvka_minedge_cm.spv.inc"
 };
 
 // K3 — the medoid reduction (Phase 3, §3.8).
 const uint32_t kMedoidSumSpv[] = {
-#include "medoid_sum.spv.inc"
+#include "shaders/compiled/medoid_sum.spv.inc"
 };
 
 const uint32_t kSubgroupProbeSpv[] = {
-#include "subgroup_probe.spv.inc"
+#include "shaders/compiled/subgroup_probe.spv.inc"
 };
 
 // Which shader a cached pipeline was built from.  Part of the cache key: the

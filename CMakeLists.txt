@@ -30,49 +30,29 @@ set(EXTENSION_SOURCES
     src/platform/dynload.cpp
 )
 
-# ---------------------------------------------------------------------------
-# Vulkan compute backend (doc/vulkan_backend_plan.md).
-#
-# Compile-time only: the shaders become SPIR-V via glslc and are embedded as
-# uint32_t arrays, and the loader is dlopen'd at run time (§3.6), so nothing
-# here adds a link-time dependency and the extension still loads on a machine
-# with no Vulkan at all.  Both the headers and glslc are needed to *build* it;
-# without either, the backend is compiled out and every fit takes the CPU path.
-# ---------------------------------------------------------------------------
-option(HDBSCAN_ENABLE_VULKAN "Build the Vulkan compute backend when its tools are available" ON)
-if(HDBSCAN_ENABLE_VULKAN)
+# Community builds get the headers from vcpkg. The loader is resolved at
+# runtime, and the checked-in SPIR-V needs no shader compiler on the builder.
+option(HDBSCAN_ENABLE_VULKAN "Build the Vulkan compute backend when available" ON)
+set(HDBSCAN_HAVE_VULKAN OFF)
+if(HDBSCAN_ENABLE_VULKAN AND NOT EMSCRIPTEN AND NOT WASM_LOADABLE_EXTENSIONS
+   AND CMAKE_SIZEOF_VOID_P EQUAL 8)
     find_path(HDBSCAN_VULKAN_INCLUDE_DIR vulkan/vulkan.h)
-    find_program(HDBSCAN_GLSLC NAMES glslc)
-endif()
+    if(HDBSCAN_VULKAN_INCLUDE_DIR)
+        # The optional FP16 kernels use types missing from older SDKs.
+        file(STRINGS "${HDBSCAN_VULKAN_INCLUDE_DIR}/vulkan/vulkan_core.h"
+             HDBSCAN_HAS_COOPMAT_HEADERS REGEX "^#define VK_KHR_cooperative_matrix " LIMIT_COUNT 1)
+    endif()
 
-if(HDBSCAN_ENABLE_VULKAN AND HDBSCAN_VULKAN_INCLUDE_DIR AND HDBSCAN_GLSLC)
-    set(HDBSCAN_HAVE_VULKAN ON)
-    set(HDBSCAN_SHADER_GEN_DIR ${CMAKE_CURRENT_BINARY_DIR}/generated/vulkan)
-    file(MAKE_DIRECTORY ${HDBSCAN_SHADER_GEN_DIR})
-
-    # -mfmt=num emits bare comma-separated words, so the output is directly
-    # #include-able inside a uint32_t[] initialiser.
-    set(HDBSCAN_SHADERS knn_tile boruvka_minedge medoid_sum knn_tile_cm boruvka_minedge_cm subgroup_probe)
-    set(HDBSCAN_SHADER_OUTPUTS "")
-    foreach(shader ${HDBSCAN_SHADERS})
-        set(shader_src ${CMAKE_CURRENT_SOURCE_DIR}/src/vulkan/shaders/${shader}.comp)
-        set(shader_out ${HDBSCAN_SHADER_GEN_DIR}/${shader}.spv.inc)
-        add_custom_command(
-            OUTPUT ${shader_out}
-            COMMAND ${HDBSCAN_GLSLC} --target-env=vulkan1.2 -O -mfmt=num
-                    -o ${shader_out} ${shader_src}
-            DEPENDS ${shader_src}
-            COMMENT "glslc ${shader}.comp -> SPIR-V"
-            VERBATIM)
-        list(APPEND HDBSCAN_SHADER_OUTPUTS ${shader_out})
-    endforeach()
-    add_custom_target(hdbscan_shaders DEPENDS ${HDBSCAN_SHADER_OUTPUTS})
-
-    list(APPEND EXTENSION_SOURCES src/vulkan/context.cpp src/vulkan/vk_hdbscan.cpp)
-    message(STATUS "hdbscan: Vulkan backend enabled (glslc: ${HDBSCAN_GLSLC})")
-elseif(HDBSCAN_ENABLE_VULKAN)
-    message(STATUS "hdbscan: Vulkan backend DISABLED "
-                   "(vulkan/vulkan.h: ${HDBSCAN_VULKAN_INCLUDE_DIR}, glslc: ${HDBSCAN_GLSLC})")
+    if(HDBSCAN_HAS_COOPMAT_HEADERS)
+        include(src/vulkan/shaders/shaders.cmake)
+        set(HDBSCAN_HAVE_VULKAN ON)
+        list(APPEND EXTENSION_SOURCES src/vulkan/context.cpp src/vulkan/vk_hdbscan.cpp)
+        message(STATUS "hdbscan: Vulkan backend enabled (bundled SPIR-V)")
+    elseif(VCPKG_BUILD)
+        message(FATAL_ERROR "hdbscan: expected Vulkan headers with VK_KHR_cooperative_matrix from vcpkg")
+    else()
+        message(STATUS "hdbscan: CPU-only build (missing Vulkan headers with VK_KHR_cooperative_matrix)")
+    endif()
 else()
     message(STATUS "hdbscan: CPU-only build")
 endif()
@@ -82,9 +62,7 @@ build_loadable_extension(${TARGET_NAME} " " ${EXTENSION_SOURCES})
 
 if(HDBSCAN_HAVE_VULKAN)
     foreach(target ${EXTENSION_NAME} ${LOADABLE_EXTENSION_NAME})
-        add_dependencies(${target} hdbscan_shaders)
-        target_include_directories(${target} PRIVATE
-            ${HDBSCAN_VULKAN_INCLUDE_DIR} ${HDBSCAN_SHADER_GEN_DIR})
+        target_include_directories(${target} PRIVATE ${HDBSCAN_VULKAN_INCLUDE_DIR})
         target_compile_definitions(${target} PRIVATE HDBSCAN_HAVE_VULKAN)
     endforeach()
 endif()

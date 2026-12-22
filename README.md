@@ -93,9 +93,14 @@ whenever the setting is empty.
 ## Build
 
 The build needs a C++17 toolchain, CMake, and the pinned Git submodules.
-Install the Vulkan headers and `glslc` to include the Vulkan backend. For
-example, on Debian or Ubuntu the packages are `libvulkan-dev` and `glslc`.
-The build embeds the shaders and loads the Vulkan driver at runtime.
+Native 64-bit community builds get `vulkan-headers` through vcpkg and embed
+the precompiled SPIR-V shaders in the extension. The driver loads at runtime,
+so a machine without Vulkan can still run CPU queries.
+
+For a local build without vcpkg, install Vulkan headers that define
+`VK_KHR_cooperative_matrix` (for example, a recent `libvulkan-dev` on Debian
+or Ubuntu). Without suitable headers, CMake builds the CPU backend alone.
+WebAssembly builds are CPU-only.
 
 ```bash
 git submodule update --init --recursive
@@ -113,6 +118,17 @@ To check cold and cached FP16 cooperative matrix pipelines on Linux, run
 `bench/build.sh` and then `bench/vk_coopmat_check.sh NVIDIA`. The optional
 argument selects a device. This check uses Python 3 and GNU `timeout`.
 It exits with status 77 for unsupported hardware and 124 for a 30-second timeout.
+
+### Updating the Vulkan shaders
+
+Only shader authors need `glslc`. After editing a `.comp` file, regenerate
+the bundled shaders from the repository root and commit the changed
+`.spv.inc` files with the source. The bundled shaders were generated with
+shaderc 2024.4. CMake checks the source hashes when configuring a Vulkan build.
+
+```bash
+cmake -P src/vulkan/shaders/shaders.cmake
+```
 
 ## Verification
 

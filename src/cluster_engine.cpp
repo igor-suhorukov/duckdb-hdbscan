@@ -121,8 +121,7 @@ std::string ClusterRun(const float* X, size_t m, size_t n, size_t total_records,
         }
 #else
         if (params.backend == Backend::Vulkan) {
-            return "Vulkan backend requested but this build has no Vulkan support "
-                   "(vulkan/vulkan.h and glslc are needed at build time)";
+            return "Vulkan backend requested but this build has no Vulkan support";
         }
 #endif
 
@@ -182,8 +181,7 @@ std::string RelativeValidityRun(const float* X, size_t m, size_t n, const int64_
         }
 #else
         if (params.backend == Backend::Vulkan) {
-            return "Vulkan backend requested but this build has no Vulkan support "
-                   "(vulkan/vulkan.h and glslc are needed at build time)";
+            return "Vulkan backend requested but this build has no Vulkan support";
         }
 #endif
 

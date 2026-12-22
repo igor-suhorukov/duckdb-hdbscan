@@ -46,17 +46,11 @@ cc "${CFLAGS[@]}" -o "$out/concurrent_check" "$here/concurrent_check.c" \
     -I"$duckdb_inc" -L"$duckdb_lib" -lduckdb -pthread \
     -Wl,-rpath,'$ORIGIN/../../build/release/src'
 
-# The Vulkan backend is a compile-time option here for the same reason it is in
-# CMakeLists.txt: headers and glslc to build, nothing to link.
+# Use the same bundled shaders and header requirements as the extension.
 vk_inc="${VULKAN_INCLUDE:-/usr/include}"
 vk_objs=()
-if [[ -f "$vk_inc/vulkan/vulkan.h" ]] && command -v glslc >/dev/null 2>&1; then
-    echo "==> shaders (glslc)"
-    for shader in knn_tile boruvka_minedge medoid_sum knn_tile_cm boruvka_minedge_cm subgroup_probe; do
-        glslc --target-env=vulkan1.2 -O -mfmt=num \
-            -o "$obj/$shader.spv.inc" "$root/src/vulkan/shaders/$shader.comp"
-    done
-    CXXFLAGS+=(-DHDBSCAN_HAVE_VULKAN -I"$vk_inc" -I"$obj")
+if [[ -f "$vk_inc/vulkan/vulkan.h" ]] && grep -q '^#define VK_KHR_cooperative_matrix ' "$vk_inc/vulkan/vulkan_core.h"; then
+    CXXFLAGS+=(-DHDBSCAN_HAVE_VULKAN -I"$vk_inc")
     c++ "${CXXFLAGS[@]}" -c -o "$obj/vk_context.o" "$root/src/vulkan/context.cpp"
     c++ "${CXXFLAGS[@]}" -c -o "$obj/vk_hdbscan.o" "$root/src/vulkan/vk_hdbscan.cpp"
     c++ "${CXXFLAGS[@]}" -c -o "$obj/dynload.o" "$root/src/platform/dynload.cpp"
@@ -64,8 +58,7 @@ if [[ -f "$vk_inc/vulkan/vulkan.h" ]] && command -v glslc >/dev/null 2>&1; then
     echo "==> vk_probe"
     cc "${CFLAGS[@]}" -o "$out/vk_probe" "$here/vk_probe.c" -I"$vk_inc" -ldl
 else
-    echo "==> Vulkan SKIPPED — need vulkan/vulkan.h under $vk_inc and glslc on PATH"
-    echo "    sudo apt install libvulkan-dev glslc"
+    echo "==> Vulkan SKIPPED — need headers with VK_KHR_cooperative_matrix under $vk_inc"
 fi
 
 echo "==> stage_timing"

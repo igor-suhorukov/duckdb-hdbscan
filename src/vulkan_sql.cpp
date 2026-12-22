@@ -154,7 +154,7 @@ void HdbscanGpuInfoExecute(duckdb::DataChunk &, duckdb::ExpressionState &state,
         info += " [selector '" + vk::DeviceSelector() + "']";
     }
 #else
-    info += "not built (needs vulkan/vulkan.h and glslc at build time)";
+    info += "not built";
 #endif
 
     result.SetVectorType(VectorType::CONSTANT_VECTOR);
