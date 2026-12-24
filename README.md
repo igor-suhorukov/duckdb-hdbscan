@@ -1,8 +1,33 @@
 # DuckDB `hdbscan` extension
 
-HDBSCAN clustering over embedding vectors stored in a `FLOAT[]` / `FLOAT[N]`
-column. The portable CPU engine handles clustering and automatically uses
-Vulkan for eligible workloads. The DuckDB submodule pins version **2.0.1**.
+Group embedding vectors stored in a `FLOAT[]` or `FLOAT[N]` column by density
+without specifying the number of clusters. The extension automatically uses
+Vulkan for eligible workloads and runs on the CPU otherwise.
+
+## Installation
+
+Install `hdbscan` once from the [DuckDB Community Extensions repository](https://github.com/duckdb/community-extensions/tree/main/extensions/hdbscan)
+and load it in each DuckDB session.
+
+```sql
+INSTALL hdbscan FROM community;
+LOAD hdbscan;
+```
+
+## Quick start
+
+Generate two groups of points and count how many points HDBSCAN assigns to each
+cluster. This query returns two clusters of 10 points each.
+
+```sql
+SELECT label, count(*) AS points
+FROM hdbscan(
+    'SELECT i AS id, [i % 2 * 10, i * 0.01]::FLOAT[] AS embedding FROM range(20) t(i)',
+    min_cluster_size => 3
+)
+GROUP BY label
+ORDER BY label;
+```
 
 ## SQL interfaces
 
@@ -90,9 +115,10 @@ whenever the setting is empty.
 | `DUCKDB_HDBSCAN_VULKAN_EXPANDED=1` | expanded-form distances (`‖a‖²+‖b‖²−2a·b`), a precision experiment — plan §8 |
 | `DUCKDB_HDBSCAN_VULKAN_COOPMAT=1` | fp16 cooperative-matrix kernels, an experiment arm that reclusters real points — plan §5.4 |
 
-## Build
+## Build from source
 
 The build needs a C++17 toolchain, CMake, and the pinned Git submodules.
+The DuckDB submodule pins version **2.0.1**.
 Native 64-bit community builds get `vulkan-headers` through vcpkg and embed
 the precompiled SPIR-V shaders in the extension. The driver loads at runtime,
 so a machine without Vulkan can still run CPU queries.
